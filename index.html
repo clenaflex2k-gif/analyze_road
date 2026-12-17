@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>路面状況データロガー</title>
+  <style>
+    body { font-family: sans-serif; padding: 16px; max-width: 600px; margin: auto; background: #f4f6f8; }
+    h2 { margin-top: 0; color: #333; }
+    .card { background: #fff; padding: 16px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); margin-bottom: 16px; }
+    button { width: 100%; padding: 14px; font-size: 16px; font-weight: bold; border: none; border-radius: 6px; margin-bottom: 10px; cursor: pointer; }
+    #btnConnect { background: #007bff; color: white; }
+    #btnRecord { background: #28a745; color: white; }
+    #btnRecord.recording { background: #dc3545; }
+    #btnDownload { background: #6c757d; color: white; }
+    button:disabled { background: #ccc; cursor: not-allowed; }
+    .data-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-family: monospace; font-size: 14px; }
+    .label { color: #666; font-size: 12px; }
+  </style>
+</head>
+<body>
+
+  <h2>🚗 路面振動 & GPSロガー</h2>
+
+  <div class="card">
+    <button id="btnConnect">1. M5StickCとBLE接続 & GPS開始</button>
+    <button id="btnRecord" disabled>2. 記録開始</button>
+    <button id="btnDownload" disabled>3. CSVをダウンロード (0件)</button>
+    <div id="status" style="font-size: 14px; color: #555; margin-top: 8px;">ステータス: 未接続</div>
+  </div>
+
+  <div class="card">
+    <div class="data-grid">
+      <div><span class="label">加速度 X (G)</span><div id="valAx">-</div></div>
+      <div><span class="label">緯度 (Lat)</span><div id="valLat">-</div></div>
+      <div><span class="label">加速度 Y (G)</span><div id="valAy">-</div></div>
+      <div><span class="label">経度 (Lon)</span><div id="valLon">-</div></div>
+      <div><span class="label">加速度 Z (G)</span><div id="valAz">-</div></div>
+      <div><span class="label">速度 (m/s) / 精度</span><div id="valSpd">-</div></div>
+    </div>
+  </div>
+
+<script>
+  const SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dCCA9E".toLowerCase();
+  const CHAR_UUID_TX = "6e400003-b5a3-f393-e0a9-e50e24dCCA9E".toLowerCase();
+
+  let isRecording = false;
+  let logData = []; // CSV行を格納する配列
+  let latestGps = { lat: "", lon: "", speed: "", accuracy: "" };
+
+  const btnConnect = document.getElementById("btnConnect");
+  const btnRecord = document.getElementById("btnRecord");
+  const btnDownload = document.getElementById("btnDownload");
+  const statusEl = document.getElementById("status");
+
+  // 1. BLE接続 と GPS監視の開始
+  btnConnect.addEventListener("click", async () => {
+    try {
+      statusEl.textContent = "ステータス: GPS取得を開始中...";
+      startGpsWatch();
+
+      statusEl.textContent = "ステータス: BLEデバイスを検索中...";
+      const device = await navigator.bluetooth.requestDevice({
+        filters: [{ namePrefix: "M5StickC" }],
+        optionalServices: [SERVICE_UUID]
+      });
+
+      device.addEventListener("gattserverdisconnected", () => {
+        statusEl.textContent = "ステータス: BLEが切断されました";
+        isRecording = false;
+        btnRecord.textContent = "2. 記録開始";
+        btnRecord.classList.remove("recording");
+        btnRecord.disabled = true;
+      });
+
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(SERVICE_UUID);
+      const characteristic = await service.getCharacteristic(CHAR_UUID_TX);
+
+      await characteristic.startNotifications();
+      characteristic.addEventListener("characteristicvaluechanged", handleBleData);
+
+      statusEl.textContent = "ステータス: 接続完了（待機中）";
+      btnConnect.disabled = true;
+      btnRecord.disabled = false;
+    } catch (error) {
+      console.error(error);
+      statusEl.textContent = "エラー: " + error.message;
+    }
+  });
+
+  // GPSの継続取得
+  function startGpsWatch() {
+    if (!("geolocation" in navigator)) {
+      alert("このブラウザはGPSに対応していません");
+      return;
+    }
+    navigator.geolocation.watchPosition(
+      (pos) => {
+        latestGps.lat = pos.coords.latitude.toFixed(7);
+        latestGps.lon = pos.coords.longitude.toFixed(7);
+        latestGps.speed = pos.coords.speed !== null ? pos.coords.speed.toFixed(2) : "0.00";
+        latestGps.accuracy = pos.coords.accuracy !== null ? pos.coords.accuracy.toFixed(1) : "";
+
+        document.getElementById("valLat").textContent = latestGps.lat;
+        document.getElementById("valLon").textContent = latestGps.lon;
+        document.getElementById("valSpd").textContent = `${latestGps.speed} m/s (±${latestGps.accuracy}m)`;
+      },
+      (err) => {
+        console.warn("GPS Error:", err);
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 }
+    );
+  }
+
+  // BLEデータ受信時の処理（50Hzで呼ばれる）
+  const decoder = new TextDecoder("utf-8");
+  let uiUpdateCounter = 0;
+
+  function handleBleData(event) {
+    const rawStr = decoder.decode(event.target.value);
+    const parts = rawStr.split(",");
+    if (parts.length !== 3) return;
+
+    const [ax, ay, az] = parts;
+    const timestamp = Date.now(); // UNIXミリ秒
+
+    // 画面描画負荷を下げるため10回に1回（5Hz）だけUI更新
+    uiUpdateCounter++;
+    if (uiUpdateCounter % 10 === 0) {
+      document.getElementById("valAx").textContent = ax;
+      document.getElementById("valAy").textContent = ay;
+      document.getElementById("valAz").textContent = az;
+    }
+
+    // 記録中なら配列に追加
+    if (isRecording) {
+      logData.push(`${timestamp},${ax},${ay},${az},${latestGps.lat},${latestGps.lon},${latestGps.speed},${latestGps.accuracy}`);
+      if (logData.length % 50 === 0) {
+        btnDownload.textContent = `3. CSVをダウンロード (${logData.length}件)`;
+      }
+    }
+  }
+
+  // 2. 記録開始 / 停止ボタン
+  btnRecord.addEventListener("click", () => {
+    if (!isRecording) {
+      isRecording = true;
+      btnRecord.textContent = "■ 記録停止";
+      btnRecord.classList.add("recording");
+      statusEl.textContent = "ステータス: 🔴 データ記録中...";
+    } else {
+      isRecording = false;
+      btnRecord.textContent = "2. 記録再開";
+      btnRecord.classList.remove("recording");
+      statusEl.textContent = "ステータス: 記録停止（ダウンロード可能）";
+      btnDownload.disabled = logData.length === 0;
+      btnDownload.textContent = `3. CSVをダウンロード (${logData.length}件)`;
+    }
+  });
+
+  // 3. CSVダウンロード
+  btnDownload.addEventListener("click", () => {
+    const header = "timestamp_ms,ax,ay,az,lat,lon,speed_mps,gps_accuracy_m\n";
+    const csvContent = header + logData.join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+
+    const a = document.createElement("a");
+    const nowStr = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    a.href = url;
+    a.download = `road_log_${nowStr}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+</script>
+</body>
+</html>
